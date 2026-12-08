@@ -307,6 +307,52 @@
       prov.remote ? null : actBtn("Remove", { action: "remove", provider: prov.id, number: acct.number })));
   }
 
+  // --- the list: every account one after another, numbers only, like `ccswap list` ---
+  function winRow(w) {
+    const pct = typeof w.pct === "number" ? w.pct : null;
+    const passed = w.resetsAt && Date.parse(w.resetsAt) <= Date.now();
+    return h("div", { class: "lw " + (pct == null ? "unknown" : level(pct)) },
+      h("span", { text: w.label || w.id || "" }), h("b", { text: pct == null ? "?" : quotaLabel(pct) }),
+      h("span", { text: !w.resetsAt ? "" : passed ? "reset" : `in ${countdown(w.resetsAt)}` }),
+      h("span", { text: w.resetsAt ? clock(w.resetsAt) : "" }));
+  }
+  // The account whose weekly limit resets next (a future reset; disabled accounts left out).
+  function soonestWeekly(prov) {
+    let best = null, at = Infinity;
+    for (const a of prov.accounts || []) {
+      if (a.disabled) continue;
+      for (const w of Array.isArray(a.windows) ? a.windows : []) {
+        const t = Date.parse(w.resetsAt);
+        if (!w.scope && w.durationS > 21600 && t > Date.now() && t < at) { at = t; best = a.number; }
+      }
+    }
+    return best;
+  }
+  function accountRow(prov, acct, star) {
+    return h("div", { class: "la" + (acct.active ? " on" : "") },
+      h("div", { class: "lh" },
+        h("span", { class: "num", text: String(acct.number) }),
+        h("span", { class: "em", title: label(acct), text: label(acct) + (acct.disabled ? " (disabled)" : "") }),
+        star ? h("span", { class: "star", title: "Weekly limit resets soonest", text: "★" }) : null,
+        acct.plan ? h("span", { class: "muted", text: acct.plan }) : null,
+        acct.active ? h("span", { class: "act", text: "ACTIVE" }) : null,
+        h("span", { class: "spacer" }), switchButton(prov, acct)),
+      ...(Array.isArray(acct.windows) ? acct.windows : []).map(winRow),
+      acct.note ? h("div", { class: "note", text: acct.note }) : null);
+  }
+  function autoToggle(prov) {
+    if (!(prov.capabilities.autoSwitch && prov.autoSwitch)) return null;
+    return autoOn(prov) ? autoChip("Auto on", () => post({ action: "toggleAuto", provider: prov.id, enabled: false }))
+      : h("button", { class: "chip", text: "Auto off", onclick: () => post({ action: "toggleAuto", provider: prov.id, enabled: true }) });
+  }
+  function listView() {
+    return shown().map((p) => accent(h("section", { class: "lp" },
+      h("div", { class: "lt" }, h("span", { class: "ll" }, logo(p.id)), h("span", { text: p.label }), h("span", { class: "spacer" }), autoToggle(p)),
+      p.error ? h("div", { class: "err", text: p.error }) : null,
+      failureRow(p),
+      ...(p.accounts || []).map((a) => accountRow(p, a, a.number === soonestWeekly(p)))), p.id));
+  }
+
   function autoOn(prov) { return !!(prov.autoSwitch && prov.autoSwitch.enabled); }
   function autoChip(text, onclick, title) {
     return h(onclick ? "button" : "span", { class: "chip", onclick, title }, h("i"), text);
@@ -539,16 +585,19 @@
         const left = remaining();
         const value = thresholdPct(s.threshold, left);
         const label = thresholdLabel(value);
-        const out = h("span", { class: "muted", text: label });
-        const rng = h("input", { type: "range", min: left ? 0.1 : 40, max: left ? 60 : 99.9, step: 0.1,
-          value, "aria-label": "Switch at", "aria-valuetext": label });
-        rng.addEventListener("input", () => {
-          out.textContent = thresholdLabel(rng.value);
-          rng.setAttribute("aria-valuetext", out.textContent);
+        const out = h("span", { class: "muted", text: "%" + quotaSuffix() });
+        const box = h("input", { type: "number", class: "num", min: left ? 0.1 : 40, max: left ? 60 : 99.9, step: 0.1,
+          value, "aria-label": "Switch at", title: label });
+        box.addEventListener("change", () => {
+          const n = Number(box.value), lo = Number(box.min), hi = Number(box.max);
+          if (!isFinite(n) || n < lo || n > hi) { box.value = value; return; } // out of range: put the saved value back
+          post({ action: "setThreshold", value: thresholdPct(n, left) });
         });
-        rng.addEventListener("change", () => post({ action: "setThreshold", value: thresholdPct(Number(rng.value), left) }));
-        return setRow("Switch at", null, h("div", { class: "row" }, rng, out));
-      })()));
+        box.addEventListener("keydown", (e) => { if (e.key === "Enter") box.blur(); });
+        return setRow("Switch at", null, h("div", { class: "row" }, box, out));
+      })(),
+      setRow("Switch to", null, seg([["consume-first", "Weekly resets soonest ★"], ["best", "Most left"]],
+        s.strategy || "best", (v) => post({ action: "setStrategy", value: v })))));
     const lines = Array.isArray(data.history) ? data.history : [];
     wrap.append(group("Switch history", ...lines.map((l) => h("div", { class: "logline", text: l })),
       lines.length ? null : h("div", { class: "muted", text: "No switches logged yet" }),
@@ -581,7 +630,7 @@
       h("button", { class: "chip", title: any ? `Auto-switch strategy: ${data.settings.strategy || "best"}` : "Auto-switch is off",
         onclick: () => {
           tab = "settings"; draw();
-          document.querySelector("input[type=range]").focus();
+          document.querySelector("input.num").focus();
         } }, any ? h("i") : null, `${any ? "Auto" : "Switch"} at ${threshold}`),
       h("button", { class: "ib" + (checking() ? " spin" : ""), title: "Refresh", "aria-label": checking() ? "Refreshing" : "Refresh",
         onclick: () => post({ action: "refresh" }) }, icon("refresh")));
@@ -617,7 +666,7 @@
     const prov = data.providers.find((p) => p.id === tab);
     if (!prov && tab !== "overview" && tab !== "settings") tab = "overview";
     drawHead();
-    drawTabs();
+    document.getElementById("tabs").replaceChildren(); // one list, no tabs (nav:empty hides it)
     view.replaceChildren();
     if (note && note.until > Date.now()) view.append(h("div", { class: "card " + (note.bad ? "err" : "note"), text: note.text }));
     if (data.update) view.append(h("div", { class: "card note" }, h("div", { class: "actions" },
@@ -625,7 +674,7 @@
     if (tab === "overview" && data.health && data.health.attention && data.health.label) {
       view.append(h("div", { class: "card err", text: data.health.label }));
     }
-    if (tab === "overview") for (const p of shown()) view.append(overviewCard(p));
+    if (tab === "overview") view.append(...listView());
     else if (tab === "settings") view.append(settingsTab());
     else view.append(providerTab(prov));
     view.scrollTop = keep;

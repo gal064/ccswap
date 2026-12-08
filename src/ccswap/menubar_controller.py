@@ -446,7 +446,7 @@ class MenuBarController:
         remote.auto_on = self.settings.remote_auto_switch
         if remote.is_due(self.settings.refresh_interval):  # one interval for local and remote
             remote.polling = True  # before the spawn, so the next tick can't start a second poll
-            self._spawn(remote.poll, self.threshold())  # untracked: a relaunch need not wait on ssh
+            self._spawn(remote.poll, self.threshold(), self.strategy())  # untracked: no relaunch waits on ssh
         dirty, remote.dirty = remote.dirty, False
         return dirty
 
@@ -978,6 +978,15 @@ class MenuBarController:
             self.alert(APP, f"Couldn't set threshold: {e}")
             return False
         self._restart_running_engines()  # the shared setting applies immediately
+        return True
+
+    def set_strategy(self, value: str) -> bool:
+        try:
+            set_setting(self.backup_root, "autoswitch.strategy", value)
+        except Exception as e:
+            self.alert(APP, f"Couldn't set strategy: {e}")
+            return False
+        self._restart_running_engines()  # like the threshold: the shared setting applies now
         return True
 
     def set_quota_display(self, value: str) -> bool:

@@ -103,9 +103,10 @@ def test_auto_on_runs_auto_once_before_list():
     ssh = FakeSSH(poll_output(" claude=0"))
     remote = RemoteHost("devbox", run=ssh)
     remote.auto_on = True
-    remote.poll(threshold=85.0)
+    remote.poll(threshold=85.0, strategy="consume-first")
     command = ssh.calls[0][-1]
-    assert command.index("ccswap auto --once --threshold 85") < command.index("ccswap list --json")
+    assert "ccswap auto --once --threshold 85 --strategy consume-first" in command
+    assert command.index("ccswap auto --once") < command.index("ccswap list --json")
     assert "codex auto" not in command  # no remote Codex accounts
     assert entry(remote)["autoSwitch"] == {"enabled": True, "running": True, "failure": None}
     ssh.stdout = poll_output(" claude=1")

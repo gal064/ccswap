@@ -159,3 +159,22 @@ img[data-p="codex"] { transform: scale(1.15); } img[data-p="agy"] { transform: s
 .spin svg { animation: spin .9s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .btn.busy::before, .spin svg { animation: none; } }
+
+/* the account list (listView): numbers only, one account after another */
+.lp { margin: 0 0 10px; }
+.lt { display: flex; align-items: center; gap: 6px; color: var(--accent, var(--text)); font-weight: 600; font-size: 14px; padding: 2px 2px 8px; }
+.la { padding: 9px 10px; border-radius: 10px; font-size: 14px; margin-bottom: 4px; }
+.la.on { background: color-mix(in srgb, var(--accent, var(--neutral)) 18%, transparent); }
+.lh { display: flex; align-items: center; gap: 8px; min-height: 26px; margin-bottom: 3px; }
+.lh .num { color: var(--muted); font-variant-numeric: tabular-nums; }
+.lh .em { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.lh .act { color: var(--accent, var(--text)); font-size: 10px; font-weight: 700; letter-spacing: .04em; }
+.lh .btn { padding: 2px 11px; font-size: 13px; }
+.lw { display: grid; grid-template-columns: 46px 42px 84px auto; column-gap: 12px; margin-left: 14px; font-size: 13px;
+  font-variant-numeric: tabular-nums; color: var(--muted); line-height: 1.85; white-space: nowrap; }
+.lw b { color: var(--level); text-align: right; font-weight: 600; }
+.lt .ll { width: 18px; height: 18px; display: grid; place-items: center; flex: none; }
+.lt .ll img { width: 18px; height: 18px; object-fit: contain; }
+.lh .star { color: #E8B931; font-size: 13px; }
+input.num { width: 64px; padding: 3px 6px; font: inherit; color: var(--text); background: var(--glass);
+  border: 1px solid var(--card-line); border-radius: 6px; text-align: right; -webkit-user-select: text; }

@@ -8,7 +8,8 @@ refresh interval (``menubar.refreshInterval``, at least a minute) it runs
 tab, e.g. "Claude Code · devbox".
 
 With ``menubar.remoteAutoSwitch`` on, the same ssh call first runs
-``ccswap [codex] auto --once --threshold <this Mac's autoswitch.threshold>``,
+``ccswap [codex] auto --once`` with this Mac's ``autoswitch.threshold`` (and,
+for Claude, ``autoswitch.strategy``),
 so one interval drives both the display and the switching. Switching happens
 only while this Mac is awake and can reach the host.
 
@@ -109,7 +110,7 @@ class RemoteHost:
         interval = max(interval, MIN_INTERVAL_S)
         return self.due or self.last_poll is None or now - self.last_poll >= interval
 
-    def poll(self, threshold: float | None = None) -> None:
+    def poll(self, threshold: float | None = None, strategy: str | None = None) -> None:
         """Worker thread: one ssh round trip. With auto on, ``auto --once`` first, then ``list``."""
         self.polling, self.due, self.last_poll = True, False, time.monotonic()
         command = "a=''; "
@@ -117,6 +118,8 @@ class RemoteHost:
             args = ["ccswap", *([] if kind == "claude" else [kind]), "auto", "--once"]
             if threshold:
                 args += ["--threshold", f"{threshold:g}"]
+            if strategy and kind == "claude":  # `ccswap codex auto` has no --strategy
+                args += ["--strategy", strategy]
             command += f'{shlex.join(args)} >/dev/null 2>&1; a="$a {kind}=$?"; '
         command += f"ccswap list --json; printf '\\n{MARKER}%s' \"$a\""
         try:

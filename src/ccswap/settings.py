@@ -301,6 +301,8 @@ class MenuBarConfig:
     refresh_interval: int = 60
     auto_switch_enabled: bool = False
     codex_auto_switch_enabled: bool = False
+    remote_host: str = ""
+    remote_refresh_interval: int = 300
 
 
 _SECTION_DEFAULT_SOURCES = {
@@ -628,6 +630,14 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "menubar", "codexAutoSwitch", "codex_auto_switch_enabled", "bool",
             help="Run Codex auto-switching inside the menu bar app",
+        ),
+        SettingSpec(
+            "menubar", "remoteHost", "remote_host", "string",
+            help="SSH host whose ccswap accounts the menu bar also shows (empty: off)",
+        ),
+        SettingSpec(
+            "menubar", "remoteRefreshInterval", "remote_refresh_interval", "int", 60, 3600,
+            help="Seconds between polls of menubar.remoteHost over SSH",
         ),
     )
 }
@@ -1203,6 +1213,7 @@ def _menubar_from_section(section: dict) -> MenuBarConfig:
         value = section[spec.json_key]
         ok = (
             value in spec.choices if spec.kind == "choice"
+            else isinstance(value, str) if spec.kind == "string"
             else isinstance(value, bool) if spec.kind == "bool"
             else isinstance(value, int) and not isinstance(value, bool) and spec.lo <= value <= spec.hi
         )

@@ -57,6 +57,7 @@ def dispatch(controller, body, confirm=None) -> dict | None:
     message) -> bool`` is the native confirmation shown before ``remove``.
     Never logs message bodies (``addToken`` carries a token).
     """
+    from ccswap.menubar_remote import REMOTE_ACTIONS, split_id
     from ccswap.providers import PROVIDERS
     from ccswap.settings import TITLE_PCT_CHOICES
 
@@ -72,8 +73,11 @@ def dispatch(controller, body, confirm=None) -> dict | None:
     value = get("value")
     pid = get("provider")
     spec = None
+    remote = split_id(pid)  # "claude@devbox": a menubar.remoteHost provider
+    if remote is not None and action not in REMOTE_ACTIONS:
+        return bad("not available for a remote host")
     if pid is not None or action in _PROVIDER_ACTIONS:
-        spec = PROVIDERS.get(pid) if isinstance(pid, str) else None
+        spec = PROVIDERS.get(remote[0] if remote else pid) if isinstance(pid, str) else None
         if spec is None and not (action in ("refresh", "addToken") and pid is None):
             return bad("unknown provider")
     caps = spec.capabilities if spec else None

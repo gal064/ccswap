@@ -31,3 +31,31 @@ ccswap menubar --uninstall-service   # stop it and remove the plist
 ```
 
 The agent lives at `~/Library/LaunchAgents/com.ccswap.menubar.plist` and logs to `~/Library/Logs/com.ccswap.menubar.{log,err}`. Click **Update** in the menu to install the new version and restart the menu bar once any in-progress account switch finishes. With a plain uv installation, Update records the `menubar` extra so future upgrades keep the GUI libraries. A terminal `ccswap upgrade` does the same, and leaves the menu bar on its old version if the new one can't load the GUI.
+
+### Another machine over SSH
+
+The popover can also show the accounts of one other machine (e.g. a Linux box you SSH into) as extra tabs such as "Claude Code · devbox", with Switch, the switch strategies and an Auto-switch toggle. ccswap must be installed there and `ssh devbox` must work without a password prompt (key in your agent).
+
+```bash
+ccswap config set menubar.remoteHost devbox            # an SSH host or ~/.ssh/config alias
+ccswap config set menubar.remoteRefreshInterval 300    # seconds between polls (60-3600)
+```
+
+Restart the menu bar after changing `remoteHost`. Every interval the menu bar runs `ccswap list --json` on the remote. That runs the remote's own store-paced pass, so polling it adds no usage requests beyond what the remote's cache already allows. The Refresh button polls at once. Adding and removing accounts stays on the remote.
+
+Auto-switch runs on the remote, so it keeps going while the Mac sleeps. Create the units once there; the toggle then enables or disables them:
+
+```ini
+# ~/.config/systemd/user/ccswap-auto.service (and ccswap-codex-auto.service with "ccswap codex auto")
+[Service]
+ExecStart=%h/.local/bin/ccswap auto
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+```bash
+systemctl --user daemon-reload
+loginctl enable-linger "$USER"   # keep user units running without an open session
+```

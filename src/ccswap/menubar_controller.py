@@ -67,6 +67,7 @@ from ccswap.menubar import (
     resolve_title_provider,
     should_surface_engine_error,
 )
+from ccswap.menubar_remote import RemoteHost, split_id
 from ccswap.settings import TITLE_PCT_CHOICES, load_settings, load_ui_settings, parse_model_names, set_setting, settings_stamp
 from ccswap.snapshot_source import SnapshotSource
 from ccswap.switcher import SENTINEL_NOTES, USAGE_RELOGIN_REQUIRED
@@ -225,6 +226,12 @@ class MenuBarController:
         self.last_switch_changed = True  # False when the last rotate kept the same account
         self._logger = getattr(claude_switcher, "_logger", None) or logging.getLogger("ccswap")
         self.settings = MenuBarSettings.load(backup_root)
+        self.remote: RemoteHost | None = None  # menubar.remoteHost; read at start only
+        if self.settings.remote_host.strip():
+            try:
+                self.remote = RemoteHost(self.settings.remote_host.strip())
+            except ValueError as e:
+                self._logger.warning("%s", e)
         self._quota_stamp = settings_stamp(backup_root)
         self.quota_display = load_ui_settings(backup_root).effective_quota_display
         self.states: dict[str, ProviderState] = {}
@@ -334,6 +341,8 @@ class MenuBarController:
     # ---- refresh plumbing -----------------------------------------------------
     def refresh(self, provider_id: str | None = None, full: bool = False) -> None:
         """Start a background refresh for one provider (None = all), one worker each."""
+        if self.remote is not None and full and (provider_id is None or split_id(provider_id)):
+            self.remote.due = True  # an explicit refresh; the timer's own refresh keeps its interval
         for pid in [provider_id] if provider_id else list(self.states):
             state = self.states.get(pid)
             if state is None or state.switcher is None or state.refreshing:
@@ -423,10 +432,42 @@ class MenuBarController:
         for pid in list(self._roster_watch):
             self._detect_roster_change(pid)
         changed |= self._drain_events()
+        changed |= self._tick_remote()
         health = self.health()
         if health != self._last_health:
             self._last_health, changed = health, True
         return changed
+
+    def _tick_remote(self) -> bool:
+        remote = self.remote
+        if remote is None:
+            return False
+        if remote.is_due(self.settings.remote_refresh_interval):
+            remote.polling = True  # before the spawn, so the next tick can't start a second poll
+            self._spawn(remote.poll)  # untracked: a relaunch need not wait on ssh
+        dirty, remote.dirty = remote.dirty, False
+        return dirty
+
+    def _remote_kind(self, provider_id) -> str | None:
+        """The provider kind of a remote id (``claude@devbox`` -> ``claude``) for our host."""
+        parts = split_id(provider_id)
+        if parts is None or self.remote is None or parts[1] != self.remote.host:
+            return None
+        return parts[0]
+
+    def _remote_done(self, error: str | None, note: str | None = None) -> bool:
+        if error:
+            self.alert(APP, error)
+            return False
+        if note:
+            self.notify(APP, note, "")
+        self.remote.due = True  # show the result at the next tick
+        return True
+
+    def _remote_async(self, fn) -> bool:
+        """Run a remote action off the main thread (toggles arrive there); the poll shows it."""
+        self._spawn(fn)  # untracked, like the poll
+        return True
 
     def _apply_results(self) -> bool:
         with self._lock:
@@ -753,6 +794,10 @@ class MenuBarController:
         return True
 
     def switch_to(self, provider_id: str, number: int) -> bool:
+        if split_id(provider_id):
+            kind = self._remote_kind(provider_id)
+            return kind is not None and self._remote_done(
+                self.remote.ccswap(kind, "switch", str(number)), f"{provider_id}: account switched")
         spec = self.providers.get(provider_id)
         sw = self._usable(provider_id, spec and spec.capabilities.switch)
         if sw is None or not self._guard(lambda: sw.switch_to(str(number))):
@@ -761,6 +806,12 @@ class MenuBarController:
         return self._done(provider_id)
 
     def rotate(self, provider_id: str, strategy: str | None) -> bool:
+        if split_id(provider_id):
+            kind = self._remote_kind(provider_id)
+            self.last_note, self.last_switch_changed = None, True
+            args = ["switch", *(["--strategy", strategy] if strategy else [])]
+            return kind is not None and self._remote_done(
+                self.remote.ccswap(kind, *args), f"{provider_id}: account switched")
         spec = self.providers.get(provider_id)
         caps = spec.capabilities if spec else None
         ok = caps is not None and caps.switch and caps.strategies and (
@@ -888,6 +939,11 @@ class MenuBarController:
         return self._done("claude")
 
     def set_auto(self, provider_id: str, enabled: bool) -> bool:
+        if split_id(provider_id):
+            kind = self._remote_kind(provider_id)
+            verb = "enable" if enabled else "disable"
+            return kind is not None and self._remote_async(
+                lambda: self._remote_done(self.remote.systemctl(verb, kind)))
         if provider_id not in self.states or not self._supports_engine(provider_id):
             return False
         if not self._save_setting(AUTO_FIELDS[provider_id], bool(enabled)):
@@ -900,6 +956,10 @@ class MenuBarController:
 
     def restart_engine(self, provider_id: str) -> bool:
         """Start the engine again (the health row's click, or after a failure)."""
+        if split_id(provider_id):
+            kind = self._remote_kind(provider_id)
+            return kind is not None and self._remote_async(
+                lambda: self._remote_done(self.remote.systemctl("restart", kind)))
         if provider_id not in self.states or not self._supports_engine(provider_id):
             return False
         self._stop_engine(provider_id)
@@ -1087,6 +1147,8 @@ def build_payload(controller: MenuBarController) -> dict:
             caps.add_token and hasattr(state.switcher, "add_account_from_token")
         )
         providers.append(entry)
+    if controller.remote is not None:
+        providers.extend(controller.remote.entries(now, _blank_passed_windows))
     return {
         "schemaVersion": PAYLOAD_SCHEMA_VERSION,
         "lastCheckedAt": controller._checked_at,

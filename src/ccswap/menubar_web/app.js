@@ -155,11 +155,12 @@
   }
 
   // --- logos ---
-  const logoSrc = (id) => LOGOS[id];
-  const colorOf = (id) => COLORS[id] || "var(--neutral)";
+  const base = (id) => String(id).split("@")[0]; // "claude@devbox" is a menubar.remoteHost provider
+  const logoSrc = (id) => LOGOS[base(id)];
+  const colorOf = (id) => COLORS[base(id)] || "var(--neutral)";
   function logo(id) {
     const src = logoSrc(id);
-    return src ? h("img", { src, alt: "", "data-p": id }) : h("span", { class: "dot", style: `background:${colorOf(id)}` });
+    return src ? h("img", { src, alt: "", "data-p": base(id) }) : h("span", { class: "dot", style: `background:${colorOf(id)}` });
   }
   const ltile = (id, sm) => h("span", { class: "ltile" + (sm ? " sm" : "") }, logo(id));
   const accent = (el, id) => { el.style.setProperty("--accent", colorOf(id)); return el; };
@@ -297,7 +298,7 @@
     }
     return h("div", { class: "acctwrap" }, h("div", { class: "acct" }, email), use, h("div", { class: "actions" }, miniBars(acct), h("span", { class: "spacer" }), switchButton(prov, acct),
       caps.disable ? actBtn(acct.disabled ? "Enable" : "Disable", { action: "toggleDisabled", provider: prov.id, number: acct.number, disabled: !acct.disabled }) : null,
-      actBtn("Remove", { action: "remove", provider: prov.id, number: acct.number })));
+      prov.remote ? null : actBtn("Remove", { action: "remove", provider: prov.id, number: acct.number })));
   }
 
   function autoOn(prov) { return !!(prov.autoSwitch && prov.autoSwitch.enabled); }
@@ -430,7 +431,7 @@
     const adding = busy === keyOf({ action: "addLogin", provider: prov.id }) || busy === keyOf({ action: "addToken", provider: prov.id });
     const add = h("button", { class: "btn" + (adding ? " busy" : ""), text: adding ? BUSY_TEXT.addLogin : "+ Add", disabled: !!busy,
       "aria-busy": adding ? "true" : null, "aria-expanded": String(addOpen), onclick: () => { addOpen = !addOpen; tokenOpen = false; draw(); } });
-    const oc = h("section", { class: "card" }, h("div", { class: "actions" }, h("span", { class: "sect", text: others.length ? "Other accounts" : "Add an account" }), h("span", { class: "spacer" }), add));
+    const oc = h("section", { class: "card" }, h("div", { class: "actions" }, h("span", { class: "sect", text: others.length || prov.remote ? "Other accounts" : "Add an account" }), h("span", { class: "spacer" }), prov.remote ? null : add));
     if (addOpen) {
       const choice = (title, sub, onclick) => h("button", { class: "choice", onclick }, h("span", { text: title }), h("span", { class: "muted", text: sub }));
       oc.append(h("div", { class: "menu" },
@@ -439,13 +440,13 @@
     }
     if (prov.addToken && tokenOpen) oc.append(tokenForm(prov));
     oc.append(...others.map((a) => otherRow(prov, a)));
-    wrap.append(oc);
+    if (others.length || !prov.remote) wrap.append(oc); // a remote has no Add, so no empty card
 
     // Tools for the active account, under its email so it's clear which account they act on.
     const tools = [];
     if (prov.id === "claude") tools.push(actBtn("Refresh credentials", { action: "refreshCreds" }));
     if (active && caps.disable) tools.push(actBtn(active.disabled ? "Enable" : "Disable", { action: "toggleDisabled", provider: prov.id, number: active.number, disabled: !active.disabled }));
-    if (active) tools.push(actBtn("Remove", { action: "remove", provider: prov.id, number: active.number }, "btn bad"));
+    if (active && !prov.remote) tools.push(actBtn("Remove", { action: "remove", provider: prov.id, number: active.number }, "btn bad"));
     if (active && tools.length) {
       // Laid out like an Other accounts row, so the two cards read the same way.
       wrap.append(h("section", { class: "card" }, h("div", { class: "sect", text: "Active account" }),
@@ -518,7 +519,7 @@
       ...Object.keys(ci).map((key) => setRow(names[key] || `Claude ${key}`, null, sw(ci[key], () => post({ action: "toggleIntegration", key }))))));
     wrap.append(group("Menu bar title",
       setRow("Show", "Auto follows the account closest to its limit",
-        seg([["auto", "Auto"]].concat(data.providers.map((p) => [p.id, p.label.split(" ")[0], p.id])), data.title.setting,
+        seg([["auto", "Auto"]].concat(data.providers.filter((p) => !p.remote).map((p) => [p.id, p.label.split(" ")[0], p.id])), data.title.setting,
           (v) => post({ action: "setTitleProvider", value: v }), true), true),
       setRow("Percentages", null, seg(TITLE_PCT.map((v) => [v, v === "both" ? "Both" : v === "off" ? "Off" : v]), s.titlePct,
         (v) => post({ action: "setTitlePct", value: v }))),
@@ -566,7 +567,7 @@
   }
   function drawHead() {
     const head = document.getElementById("head");
-    const any = data.providers.some(autoOn);
+    const any = data.providers.filter((p) => !p.remote).some(autoOn); // the header uses local settings
     const left = remaining();
     const threshold = thresholdLabel(thresholdPct(data.settings.threshold, left));
     head.replaceChildren(h("span", { class: "tile" }, headMark()), h("span", { class: "title", text: "ccswap" }),

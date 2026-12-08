@@ -442,7 +442,7 @@ def _make_shell_class():
             try:
                 from ccswap.brand import status_image
 
-                image = status_image(fill, self.controller.title_provider())
+                image = status_image(fill)  # one icon: the ccswap ring, no provider logo beside it
             except Exception:  # brand glyph not available yet: keep the ring
                 image = _ring_image(fill)
             button.setImage_(image)

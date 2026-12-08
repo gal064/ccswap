@@ -302,7 +302,7 @@ class MenuBarConfig:
     auto_switch_enabled: bool = False
     codex_auto_switch_enabled: bool = False
     remote_host: str = ""
-    remote_refresh_interval: int = 300
+    remote_auto_switch: bool = False
 
 
 _SECTION_DEFAULT_SOURCES = {
@@ -633,11 +633,11 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         ),
         SettingSpec(
             "menubar", "remoteHost", "remote_host", "string",
-            help="SSH host whose ccswap accounts the menu bar also shows (empty: off)",
+            help="SSH host whose ccswap accounts the menu bar watches instead of this Mac's (unset: local)",
         ),
         SettingSpec(
-            "menubar", "remoteRefreshInterval", "remote_refresh_interval", "int", 60, 3600,
-            help="Seconds between polls of menubar.remoteHost over SSH",
+            "menubar", "remoteAutoSwitch", "remote_auto_switch", "bool",
+            help="Auto-switch menubar.remoteHost's accounts at each refresh (ccswap auto --once over SSH)",
         ),
     )
 }

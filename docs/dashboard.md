@@ -34,28 +34,13 @@ The agent lives at `~/Library/LaunchAgents/com.ccswap.menubar.plist` and logs to
 
 ### Another machine over SSH
 
-The popover can also show the accounts of one other machine (e.g. a Linux box you SSH into) as extra tabs such as "Claude Code · devbox", with Switch, the switch strategies and an Auto-switch toggle. ccswap must be installed there and `ssh devbox` must work without a password prompt (key in your agent).
+The menu bar can watch the accounts of another machine (e.g. a Linux box you SSH into) instead of this Mac's. ccswap must be installed there and `ssh devbox` must work without a password prompt (key in your agent).
 
 ```bash
-ccswap config set menubar.remoteHost devbox            # an SSH host or ~/.ssh/config alias
-ccswap config set menubar.remoteRefreshInterval 300    # seconds between polls (60-3600)
+ccswap config set menubar.remoteHost devbox   # an SSH host or ~/.ssh/config alias
+ccswap config unset menubar.remoteHost        # back to this Mac's own accounts
 ```
 
-Restart the menu bar after changing `remoteHost`. Every interval the menu bar runs `ccswap list --json` on the remote. That runs the remote's own store-paced pass, so polling it adds no usage requests beyond what the remote's cache already allows. The Refresh button polls at once. Adding and removing accounts stays on the remote.
+Restart the menu bar after changing it. With a remote host set, the menu bar is remote-only: this Mac's own accounts are not polled, shown or switched. That way accounts saved on both machines are never read from two places at once. The popover shows tabs such as "Claude Code · devbox" with Switch and the switch strategies; adding and removing accounts stays on the remote.
 
-Auto-switch runs on the remote, so it keeps going while the Mac sleeps. Create the units once there; the toggle then enables or disables them:
-
-```ini
-# ~/.config/systemd/user/ccswap-auto.service (and ccswap-codex-auto.service with "ccswap codex auto")
-[Service]
-ExecStart=%h/.local/bin/ccswap auto
-Restart=on-failure
-
-[Install]
-WantedBy=default.target
-```
-
-```bash
-systemctl --user daemon-reload
-loginctl enable-linger "$USER"   # keep user units running without an open session
-```
+One interval drives everything: at each `menubar.refreshInterval` (at least 60 seconds for the remote) the menu bar runs one SSH command. With the remote's Auto-switch toggle on (`menubar.remoteAutoSwitch`), that command first runs `ccswap auto --once --threshold <this Mac's autoswitch.threshold>` there, then `ccswap list --json`. Both go through the remote's own usage cache, which decides when Anthropic or OpenAI is actually asked (no more than its normal 3-10 minute cadence per account), so a shorter interval adds no usage requests. Switching happens only while this Mac is awake and can reach the host; for switching around the clock, run `ccswap auto` on the remote under its own service manager instead.

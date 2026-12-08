@@ -1,4 +1,4 @@
-"""menubar.remoteHost: another machine's accounts in the popover, over SSH."""
+"""menubar.remoteHost: the menu bar shows and switches another machine's accounts over SSH."""
 
 from __future__ import annotations
 
@@ -7,10 +7,18 @@ import subprocess
 
 import pytest
 
-from ccswap import menubar_popover
+from ccswap import menubar_controller as mc
+from ccswap import menubar_popover, settings
 from ccswap.menubar_controller import _blank_passed_windows
-from ccswap.menubar_remote import MARKER, RemoteHost, parse_poll, split_id, valid_host
-from tests.test_menubar_controller import env  # noqa: F401 - fixture
+from ccswap.menubar_remote import (
+    MARKER,
+    MIN_INTERVAL_S,
+    RemoteHost,
+    parse_poll,
+    split_id,
+    valid_host,
+)
+from tests.test_menubar_controller import FakeSwitcher, snap, usage
 
 CAPS = {"switch": True, "strategies": ["best"], "disable": True, "autoSwitch": True,
         "restartAfterSwitch": False, "sessionMode": True}
@@ -40,23 +48,30 @@ class FakeSSH:
         return subprocess.CompletedProcess(argv, self.returncode, self.stdout, self.stderr)
 
 
-def poll_output(auto="active", codex="inactive"):
-    return json.dumps(LIST) + f"\n{MARKER} ccswap-auto={auto} ccswap-codex-auto={codex}"
+def poll_output(auto=""):
+    return json.dumps(LIST) + f"\n{MARKER}{auto}"
+
+
+def entry(remote):
+    return remote.entries(0.0, _blank_passed_windows)[0]
 
 
 def test_host_validation_and_ids():
     assert valid_host("devbox") and valid_host("me@10.0.0.2")
     assert not valid_host("-oProxyCommand=x") and not valid_host("a b") and not valid_host("a;b")
-    with pytest.raises(ValueError):
-        RemoteHost("-oProxyCommand=evil")
+    ssh = FakeSSH(poll_output())
+    bad = RemoteHost("-oProxyCommand=evil", run=ssh)  # still remote mode: an error, nothing run
+    bad.poll()
+    assert ssh.calls == [] and "not a valid SSH host" in entry(bad)["error"]
+    assert bad.ccswap("claude", "switch", "1").endswith("not a valid SSH host")
     assert split_id("claude@devbox") == ("claude", "devbox")
     assert split_id("claude") is None and split_id(None) is None
 
 
 def test_parse_poll_and_errors():
-    providers, auto = parse_poll(poll_output())
+    providers, auto = parse_poll(poll_output(" claude=2"))
     assert [p["id"] for p in providers] == ["claude", "agy"]
-    assert auto == {"ccswap-auto": "active", "ccswap-codex-auto": "inactive"}
+    assert auto == {"claude": "2"}
     with pytest.raises(ValueError, match="too old"):
         parse_poll(json.dumps({"claude": {}}))
     with pytest.raises(ValueError, match="remote ccswap: boom"):
@@ -72,14 +87,42 @@ def test_poll_builds_remote_entries():
     argv = ssh.calls[0]
     assert argv[0] == "ssh" and "BatchMode=yes" in argv and argv[argv.index("--") + 1] == "devbox"
     assert "ccswap list --json" in argv[-1] and ".local/bin" in argv[-1]
+    assert "auto" not in argv[-1].split("list")[0]  # auto-switch off: list only
     entries = remote.entries(0.0, _blank_passed_windows)
     assert [e["id"] for e in entries] == ["claude@devbox"]  # agy has no accounts
     e = entries[0]
     assert e["label"] == "Claude Code · devbox" and e["kind"] == "claude" and e["remote"] == "devbox"
     assert e["capabilities"]["disable"] is False and e["capabilities"]["switch"] is True
-    assert e["autoSwitch"] == {"enabled": True, "running": True, "failure": None}
+    assert e["autoSwitch"] == {"enabled": False, "running": False, "failure": None}
     assert e["accounts"][0]["plan"] == "Max 5x" and e["accounts"][0]["windows"][0]["pct"] == 40.0
     assert e["accounts"][1]["note"] == "usage: http-429"
+    assert remote.title_id() == "claude@devbox"
+
+
+def test_auto_on_runs_auto_once_before_list():
+    ssh = FakeSSH(poll_output(" claude=0"))
+    remote = RemoteHost("devbox", run=ssh)
+    remote.auto_on = True
+    remote.poll(threshold=85.0)
+    command = ssh.calls[0][-1]
+    assert command.index("ccswap auto --once --threshold 85") < command.index("ccswap list --json")
+    assert "codex auto" not in command  # no remote Codex accounts
+    assert entry(remote)["autoSwitch"] == {"enabled": True, "running": True, "failure": None}
+    ssh.stdout = poll_output(" claude=1")
+    remote.poll(threshold=85.0)
+    assert entry(remote)["autoSwitch"]["failure"] == "auto-switch check failed on devbox (exit 1)"
+    ssh.stdout = poll_output(" claude=3")  # blocked: nothing to switch to, not a failure
+    remote.poll(threshold=85.0)
+    assert entry(remote)["autoSwitch"]["failure"] is None
+
+
+def test_malformed_remote_rows_are_dropped_on_the_worker():
+    bad = {"providers": [{"id": "claude", "label": "Claude Code", "capabilities": "x",
+                          "accounts": ["nope", {"number": 1, "email": "a@x.com", "active": True}]}]}
+    remote = RemoteHost("devbox", run=FakeSSH(json.dumps(bad)))
+    remote.poll()
+    assert [a["number"] for a in entry(remote)["accounts"]] == [1]
+    assert entry(remote)["autoSwitch"] is None  # no capabilities -> no toggle
 
 
 def test_unreachable_keeps_last_data_with_error():
@@ -93,92 +136,87 @@ def test_unreachable_keeps_last_data_with_error():
     assert "timed out" in entries[0]["error"] and "last read 5m ago" in entries[0]["error"]
     fresh = RemoteHost("devbox", run=ssh)
     fresh.poll()
-    [placeholder] = fresh.entries(0.0, _blank_passed_windows)
+    placeholder = entry(fresh)
     assert placeholder["accounts"] == [] and "timed out" in placeholder["error"]
 
 
-def test_poll_interval():
+def test_poll_interval_has_a_floor():
     remote = RemoteHost("devbox", run=FakeSSH(poll_output()))
-    assert remote.is_due(300, now=0)  # first poll
+    assert remote.is_due(15, now=0)  # first poll
     remote.poll()
+    assert not remote.is_due(15, now=remote.last_poll + MIN_INTERVAL_S - 1)
+    assert remote.is_due(15, now=remote.last_poll + MIN_INTERVAL_S)
     assert not remote.is_due(300, now=remote.last_poll + 299)
-    assert remote.is_due(300, now=remote.last_poll + 300)
     remote.due = True
     assert remote.is_due(300, now=remote.last_poll)
 
 
-def with_remote(env, ssh):  # noqa: F811
-    env.ctl.remote = RemoteHost("devbox", run=ssh)
-    env.ctl.tick()
-    return env.ctl
+# ---- the controller in remote mode ------------------------------------------------
 
-
-def test_controller_polls_on_its_own_interval_and_adds_entries(env):  # noqa: F811
+@pytest.fixture
+def remote_env(tmp_path):
+    """A controller with menubar.remoteHost set; its ssh is faked, threads run inline."""
+    settings.set_setting(tmp_path, "menubar.remoteHost", "devbox")
+    claude = FakeSwitcher(snap((1, "a@x.com", usage())), config_path=tmp_path / "claude.json")
+    notes, alerts = [], []
+    ctl = mc.MenuBarController(claude, tmp_path, tmp_path / "claude-swap.log",
+                               notify=lambda *a: notes.append(a), alert=lambda *a: alerts.append(a))
     ssh = FakeSSH(poll_output())
-    ctl = with_remote(env, ssh)
+    ctl.remote._run = ssh
+    ctl._spawn = lambda fn, *a: fn(*a)
+    ctl.tick()
+    return ctl, ssh, claude, notes, alerts
+
+
+def test_remote_mode_never_reads_local_accounts(remote_env):
+    ctl, _ssh, claude, *_ = remote_env
+    ctl.start()
+    ctl.refresh()
+    ctl.refresh(full=True)
+    ctl.tick()
+    assert claude.fetches == []  # the Mac's own accounts are not polled
+    payload = ctl.payload()
+    assert [p["id"] for p in payload["providers"]] == ["claude@devbox"]
+    assert payload["title"]["resolved"] == "claude@devbox"
+    assert payload["health"] == {"label": "", "attention": False}
+    assert ctl.title_label() == "devbox"
+    assert payload["lastCheckedAt"] == ctl.remote.checked_at is not None
+
+
+def test_remote_polls_on_the_refresh_interval(remote_env):
+    ctl, ssh, *_ = remote_env
     assert len(ssh.calls) == 1
-    ctl.refresh()  # the menu bar's own timer must not poll the remote
+    ctl.refresh()  # the timer's refresh: the interval decides
     ctl.tick()
     assert len(ssh.calls) == 1
-    ctl.refresh("claude@devbox", full=True)  # the user's explicit refresh does
+    ctl.refresh("claude@devbox", full=True)  # the user's explicit refresh polls now
     ctl.tick()
     assert len(ssh.calls) == 2
-    ids = [p["id"] for p in ctl.payload()["providers"]]
-    assert "claude@devbox" in ids and "claude" in ids
 
 
-def test_remote_actions_run_over_ssh(env):  # noqa: F811
-    ssh = FakeSSH(poll_output())
-    ctl = with_remote(env, ssh)
+def test_remote_actions(remote_env):
+    ctl, ssh, _claude, notes, alerts = remote_env
     assert ctl.switch_to("claude@devbox", 2)
     assert ssh.calls[-1][-1].endswith("ccswap switch 2")
-    assert env.notes[-1][1] == "claude@devbox: account switched"
+    assert notes[-1][1] == "claude@devbox: account switched"
     assert ctl.rotate("codex@devbox", "best")
     assert ssh.calls[-1][-1].endswith("ccswap codex switch --strategy best")
-    assert ctl.set_auto("claude@devbox", False)
-    assert ssh.calls[-1][-1].endswith("systemctl --user disable --now ccswap-auto")
-    assert ctl.restart_engine("codex@devbox")
-    assert ssh.calls[-1][-1].endswith("systemctl --user restart ccswap-codex-auto")
     assert not ctl.switch_to("claude@otherhost", 1)
-
-
-def test_remote_action_failure_alerts(env):  # noqa: F811
-    ssh = FakeSSH(poll_output())
-    ctl = with_remote(env, ssh)
+    calls = len(ssh.calls)
+    assert ctl.set_auto("claude@devbox", True)  # a setting, no ssh of its own
+    assert len(ssh.calls) == calls
+    assert settings.load_menubar_settings(ctl.backup_root).remote_auto_switch is True
+    ctl.tick()  # the toggle asks for a poll now, which runs auto --once
+    assert "auto --once" in ssh.calls[-1][-1]
     ssh.returncode, ssh.stderr = 1, "Error: account 9 not found\n"
     assert not ctl.switch_to("claude@devbox", 9)
-    assert env.alerts[-1][1] == "devbox: Error: account 9 not found"
+    assert alerts[-1][1] == "devbox: Error: account 9 not found"
 
 
-def test_bridge_allows_only_remote_actions(env):  # noqa: F811
-    ctl = with_remote(env, FakeSSH(poll_output()))
+def test_bridge_allows_only_remote_actions(remote_env):
+    ctl, *_ = remote_env
     ok = menubar_popover.dispatch(ctl, {"action": "switch", "provider": "claude@devbox", "number": 2})
     assert ok["ok"] is True
     for action in ("remove", "toggleDisabled", "addLogin"):
         reply = menubar_popover.dispatch(ctl, {"action": action, "provider": "claude@devbox", "number": 1, "disabled": True})
         assert reply["ok"] is False and reply["error"] == "not available for a remote host"
-
-
-def test_malformed_remote_rows_are_dropped_on_the_worker():
-    bad = {"providers": [{"id": "claude", "label": "Claude Code", "capabilities": "x",
-                          "accounts": ["nope", {"number": 1, "email": "a@x.com", "active": True}]}]}
-    remote = RemoteHost("devbox", run=FakeSSH(json.dumps(bad)))
-    remote.poll()
-    [entry] = remote.entries(0.0, _blank_passed_windows)
-    assert [a["number"] for a in entry["accounts"]] == [1]
-    assert entry["autoSwitch"] is None  # no capabilities -> no toggle
-
-
-def test_unit_states():
-    remote = RemoteHost("devbox", run=FakeSSH(poll_output(auto="activating")))
-    remote.poll()
-    auto = remote.entries(0.0, _blank_passed_windows)[0]["autoSwitch"]
-    assert auto["enabled"] is True and auto["failure"] is None
-    remote = RemoteHost("devbox", run=FakeSSH(poll_output(auto="")))
-    remote.poll()
-    auto = remote.entries(0.0, _blank_passed_windows)[0]["autoSwitch"]
-    assert auto["enabled"] is False and auto["failure"] == "ccswap-auto is unknown on devbox"
-    remote = RemoteHost("devbox", run=FakeSSH(poll_output(auto="missing")))
-    remote.poll()
-    auto = remote.entries(0.0, _blank_passed_windows)[0]["autoSwitch"]
-    assert auto["enabled"] is False and auto["failure"].startswith("ccswap-auto isn't installed on devbox")

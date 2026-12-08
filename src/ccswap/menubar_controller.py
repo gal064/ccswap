@@ -228,10 +228,7 @@ class MenuBarController:
         self.settings = MenuBarSettings.load(backup_root)
         self.remote: RemoteHost | None = None  # menubar.remoteHost; read at start only
         if self.settings.remote_host.strip():
-            try:
-                self.remote = RemoteHost(self.settings.remote_host.strip())
-            except ValueError as e:
-                self._logger.warning("%s", e)
+            self.remote = RemoteHost(self.settings.remote_host.strip())
         self._quota_stamp = settings_stamp(backup_root)
         self.quota_display = load_ui_settings(backup_root).effective_quota_display
         self.states: dict[str, ProviderState] = {}
@@ -258,6 +255,10 @@ class MenuBarController:
         self._update_checked: float | None = None  # monotonic
         self._update_dirty = False
         self._restart_asked = False  # set from a signal handler; see request_restart()
+        if self.remote is not None:
+            # Remote mode: this Mac's own accounts are never polled, shown or switched, so the
+            # same accounts are not read from two machines (two loads on one usage budget).
+            self.providers = providers = {}
         for pid, spec in providers.items():
             self.states[pid] = self._build_state(pid, spec, claude_switcher)
 
@@ -442,9 +443,10 @@ class MenuBarController:
         remote = self.remote
         if remote is None:
             return False
-        if remote.is_due(self.settings.remote_refresh_interval):
+        remote.auto_on = self.settings.remote_auto_switch
+        if remote.is_due(self.settings.refresh_interval):  # one interval for local and remote
             remote.polling = True  # before the spawn, so the next tick can't start a second poll
-            self._spawn(remote.poll)  # untracked: a relaunch need not wait on ssh
+            self._spawn(remote.poll, self.threshold())  # untracked: a relaunch need not wait on ssh
         dirty, remote.dirty = remote.dirty, False
         return dirty
 
@@ -462,11 +464,6 @@ class MenuBarController:
         if note:
             self.notify(APP, note, "")
         self.remote.due = True  # show the result at the next tick
-        return True
-
-    def _remote_async(self, fn) -> bool:
-        """Run a remote action off the main thread (toggles arrive there); the poll shows it."""
-        self._spawn(fn)  # untracked, like the poll
         return True
 
     def _apply_results(self) -> bool:
@@ -514,6 +511,8 @@ class MenuBarController:
             self.refresh(pid)
 
     def health(self) -> tuple[str, bool]:
+        if self.remote is not None:  # no local engine to report on; remote errors show on its card
+            return "", False
         claude = self.states.get("claude")
         adapted = (claude.adapted if claude else None) or EMPTY_SNAPSHOT
         return health_label(
@@ -524,7 +523,9 @@ class MenuBarController:
         )
 
     def title_provider(self) -> str:
-        """menubar.resolve_title_provider over the active accounts."""
+        """menubar.resolve_title_provider over the active accounts (the remote's, in remote mode)."""
+        if self.remote is not None:
+            return self.remote.title_id()
         actives = {
             pid: s.adapted["active_usage"]
             for pid, s in self.states.items()
@@ -548,6 +549,8 @@ class MenuBarController:
 
     def title_label(self) -> str:
         """Name of the provider the title shows, for the status item's tooltip."""
+        if self.remote is not None:
+            return self.remote.host
         spec = self.providers.get(self.title_provider())
         return spec.label if spec else "ccswap"
 
@@ -941,9 +944,10 @@ class MenuBarController:
     def set_auto(self, provider_id: str, enabled: bool) -> bool:
         if split_id(provider_id):
             kind = self._remote_kind(provider_id)
-            verb = "enable" if enabled else "disable"
-            return kind is not None and self._remote_async(
-                lambda: self._remote_done(self.remote.systemctl(verb, kind)))
+            if kind is None or not self._save_setting("remote_auto_switch", bool(enabled)):
+                return False
+            self.remote.auto_on, self.remote.due, self.remote.dirty = bool(enabled), True, True
+            return True
         if provider_id not in self.states or not self._supports_engine(provider_id):
             return False
         if not self._save_setting(AUTO_FIELDS[provider_id], bool(enabled)):
@@ -957,9 +961,10 @@ class MenuBarController:
     def restart_engine(self, provider_id: str) -> bool:
         """Start the engine again (the health row's click, or after a failure)."""
         if split_id(provider_id):
-            kind = self._remote_kind(provider_id)
-            return kind is not None and self._remote_async(
-                lambda: self._remote_done(self.remote.systemctl("restart", kind)))
+            if self._remote_kind(provider_id) is None:
+                return False
+            self.remote.due = True  # "Restart" after a failed check: check again now
+            return True
         if provider_id not in self.states or not self._supports_engine(provider_id):
             return False
         self._stop_engine(provider_id)
@@ -1151,7 +1156,7 @@ def build_payload(controller: MenuBarController) -> dict:
         providers.extend(controller.remote.entries(now, _blank_passed_windows))
     return {
         "schemaVersion": PAYLOAD_SCHEMA_VERSION,
-        "lastCheckedAt": controller._checked_at,
+        "lastCheckedAt": controller.remote.checked_at if controller.remote else controller._checked_at,
         "health": {"label": label, "attention": attention},
         "title": {
             "setting": settings.title_provider,

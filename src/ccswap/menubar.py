@@ -115,8 +115,8 @@ class MenuBarSettings:
     refresh_interval: int = 60
     auto_switch_enabled: bool = False
     codex_auto_switch_enabled: bool = False
-    remote_host: str = ""  # SSH host shown next to local accounts (menubar_remote)
-    remote_refresh_interval: int = 300
+    remote_host: str = ""  # SSH host to watch instead of this Mac's accounts (menubar_remote)
+    remote_auto_switch: bool = False  # run `ccswap auto --once` there at each refresh
 
     @classmethod
     def load(cls, backup_root: Path) -> "MenuBarSettings":

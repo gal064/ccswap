@@ -33,6 +33,12 @@
   const BUSY_TEXT = { switch: "Switching…", rotate: "Switching…", addLogin: "Adding…", addToken: "Adding…",
     remove: "Removing…", toggleDisabled: "Saving…", refreshCreds: "Refreshing…", restartEngine: "Restarting…", toggleAuto: "Saving…", upgrade: "Updating…" };
   const checking = () => !!(data && data.providers.some((p) => p.refreshing));
+  // Providers with accounts (and the remote host, which may only carry an error);
+  // all of them when none has any, so there is still somewhere to add one.
+  const shown = () => {
+    const some = data.providers.filter((p) => p.remote || (p.accounts || []).length);
+    return some.length ? some : data.providers;
+  };
   function act(msg) {
     if (busy) return;
     busy = keyOf(msg);
@@ -519,13 +525,13 @@
       ...Object.keys(ci).map((key) => setRow(names[key] || `Claude ${key}`, null, sw(ci[key], () => post({ action: "toggleIntegration", key }))))));
     wrap.append(group("Menu bar title",
       setRow("Show", "Auto follows the account closest to its limit",
-        seg([["auto", "Auto"]].concat(data.providers.filter((p) => !p.remote).map((p) => [p.id, p.label.split(" ")[0], p.id])), data.title.setting,
+        seg([["auto", "Auto"]].concat(shown().filter((p) => !p.remote).map((p) => [p.id, p.label.split(" ")[0], p.id])), data.title.setting,
           (v) => post({ action: "setTitleProvider", value: v }), true), true),
       setRow("Percentages", null, seg(TITLE_PCT.map((v) => [v, v === "both" ? "Both" : v === "off" ? "Off" : v]), s.titlePct,
         (v) => post({ action: "setTitlePct", value: v }))),
       setRow("Account name", null, sw(s.showAccountName, () => post({ action: "toggleName", value: !s.showAccountName }))),
       setRow("Per-model limits", "e.g. Fable", sw(s.titleScoped, () => post({ action: "toggleScoped", value: !s.titleScoped })))));
-    const capable = data.providers.filter((x) => x.capabilities.autoSwitch && x.autoSwitch);
+    const capable = shown().filter((x) => x.capabilities.autoSwitch && x.autoSwitch);
     wrap.append(group("Auto-switch",
       ...capable.map((p) => setRow(p.label, null, sw(p.autoSwitch.enabled,
         () => post({ action: "toggleAuto", provider: p.id, enabled: !p.autoSwitch.enabled })))),
@@ -567,7 +573,7 @@
   }
   function drawHead() {
     const head = document.getElementById("head");
-    const any = data.providers.filter((p) => !p.remote).some(autoOn); // the header uses local settings
+    const any = data.providers.some(autoOn); // remote auto-switch uses this Mac's threshold too
     const left = remaining();
     const threshold = thresholdLabel(thresholdPct(data.settings.threshold, left));
     head.replaceChildren(h("span", { class: "tile" }, headMark()), h("span", { class: "title", text: "ccswap" }),
@@ -596,7 +602,7 @@
     const mk = (id, kid, name, tipText) => h("button", { role: "tab", class: tab === id ? "sel" : "", title: tipText || name, "aria-label": name,
       onclick: () => { tab = id; pending = null; draw(); } }, kid);
     tabs.replaceChildren(mk("overview", h("span", { class: "all", text: "All" }), "All"),
-      ...data.providers.map((p) => {
+      ...shown().map((p) => {
         const { ring, tipText } = tabRing(p);
         // logo only; the provider name is the accessible label, the tooltip adds the usage
         return mk(p.id, ring, p.label, tipText);
@@ -619,7 +625,7 @@
     if (tab === "overview" && data.health && data.health.attention && data.health.label) {
       view.append(h("div", { class: "card err", text: data.health.label }));
     }
-    if (tab === "overview") for (const p of data.providers) view.append(overviewCard(p));
+    if (tab === "overview") for (const p of shown()) view.append(overviewCard(p));
     else if (tab === "settings") view.append(settingsTab());
     else view.append(providerTab(prov));
     view.scrollTop = keep;

@@ -1,18 +1,20 @@
 """Show and switch the accounts of one other machine in the menu bar, over SSH.
 
 Set ``menubar.remoteHost`` to an SSH host (an alias from ``~/.ssh/config``
-works) that already has ccswap installed. Every ``menubar.remoteRefreshInterval``
-seconds the menu bar runs ``ccswap list --json`` there and shows each provider
-that has accounts as an extra tab, e.g. "Claude Code · devbox".
+works) that already has ccswap installed. The menu bar is then remote-only:
+this Mac's own accounts are not polled, shown or switched. On the menu bar's
+refresh interval (``menubar.refreshInterval``, at least a minute) it runs
+``ccswap list --json`` there and shows each provider that has accounts as a
+tab, e.g. "Claude Code · devbox".
 
-Nothing here talks to Anthropic or OpenAI. The remote ``list`` runs the remote
-machine's normal store-paced pass, the same one its ``ccswap auto`` reads, so
-polling the remote more often does not add usage requests (see poll_policy).
+With ``menubar.remoteAutoSwitch`` on, the same ssh call first runs
+``ccswap [codex] auto --once --threshold <this Mac's autoswitch.threshold>``,
+so one interval drives both the display and the switching. Switching happens
+only while this Mac is awake and can reach the host.
 
-Auto-switch runs on the remote machine as systemd user units, so it keeps
-working while this Mac sleeps: ``ccswap-auto`` (``ccswap auto``) and
-``ccswap-codex-auto`` (``ccswap codex auto``). The menu bar only starts and
-stops them.
+Nothing here talks to Anthropic or OpenAI. ``list`` and ``auto --once`` run the
+remote machine's normal store-paced pass, so polling the remote more often
+does not add usage requests (see poll_policy).
 
 Threading: ``poll`` and ``run`` block (ssh); call them from a worker thread.
 They only rebind plain attributes, like the controller's refresh workers.
@@ -34,9 +36,11 @@ SSH_OPTS = (
 )
 # A non-interactive ssh shell often lacks ~/.local/bin, where uv and pipx install ccswap.
 REMOTE_PATH = 'export PATH="$HOME/.local/bin:$PATH"; '
-POLL_TIMEOUT_S = 45  # `list` may fetch usage for due accounts
+POLL_TIMEOUT_S = 90  # `auto --once` and `list` may each fetch usage for due accounts
 ACTION_TIMEOUT_S = 60
-AUTO_UNITS = {"claude": "ccswap-auto", "codex": "ccswap-codex-auto"}
+MIN_INTERVAL_S = 60  # an ssh round trip plus two ccswap starts; more often shows nothing new
+AUTO_KINDS = ("claude", "codex")  # providers with `ccswap [kind] auto --once`
+AUTO_FAILED = (1, 127)  # `auto --once` exit codes: 0 switched, 2 nothing to do, 3 blocked
 MARKER = "@@ccswap-auto@@"
 _HOST_RE = re.compile(r"^[A-Za-z0-9_.@:\[\]-]+$")
 REMOTE_ACTIONS = frozenset({"refresh", "switch", "rotate", "toggleAuto", "restartEngine"})
@@ -56,13 +60,15 @@ def split_id(provider_id: object) -> tuple[str, str] | None:
 
 class RemoteHost:
     def __init__(self, host: str, run=subprocess.run) -> None:
-        if not valid_host(host):
-            raise ValueError(f"menubar.remoteHost {host!r} is not a valid SSH host")
         self.host = host
+        # An invalid host still means remote mode (never fall back to polling local
+        # accounts); it shows as an error and nothing is run.
+        self.invalid = None if valid_host(host) else f"menubar.remoteHost {host!r} is not a valid SSH host"
         self._run = run  # tests swap in a fake
         self.providers: list[dict] = []  # the remote `list --json` providers[], as received
-        self.auto: dict[str, str] = {}  # unit -> `systemctl is-active` state
-        self.error: str | None = None
+        self.auto: dict[str, str] = {}  # kind -> exit code of the last `auto --once`
+        self.auto_on = False  # menubar.remoteAutoSwitch, kept current by the controller
+        self.error: str | None = self.invalid
         self.checked_at: float | None = None  # epoch of the last good poll
         self.last_poll: float | None = None  # monotonic start of the last poll
         self.polling = False
@@ -71,6 +77,8 @@ class RemoteHost:
 
     # ---- ssh ---------------------------------------------------------------
     def run(self, command: str, timeout: float = ACTION_TIMEOUT_S) -> subprocess.CompletedProcess:
+        if self.invalid:
+            raise OSError(self.invalid)
         return self._run(
             ["ssh", *SSH_OPTS, "--", self.host, REMOTE_PATH + command],
             capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL,
@@ -80,13 +88,6 @@ class RemoteHost:
         """Run ``ccswap [kind] args`` remotely; None on success, else the error."""
         prefix = [] if kind == "claude" else [kind]
         return self._check(shlex.join(["ccswap", *prefix, *args]))
-
-    def systemctl(self, verb: str, kind: str) -> str | None:
-        unit = AUTO_UNITS.get(kind)
-        if unit is None:
-            return f"No remote auto-switch unit for {kind}"
-        args = {"enable": ["enable", "--now"], "disable": ["disable", "--now"]}.get(verb, [verb])
-        return self._check(shlex.join(["systemctl", "--user", *args, unit]))
 
     def _check(self, command: str) -> str | None:
         try:
@@ -105,18 +106,19 @@ class RemoteHost:
         if self.polling:
             return False
         now = time.monotonic() if now is None else now
+        interval = max(interval, MIN_INTERVAL_S)
         return self.due or self.last_poll is None or now - self.last_poll >= interval
 
-    def poll(self) -> None:
-        """Worker thread: one ssh round trip for the accounts and the auto units."""
+    def poll(self, threshold: float | None = None) -> None:
+        """Worker thread: one ssh round trip. With auto on, ``auto --once`` first, then ``list``."""
         self.polling, self.due, self.last_poll = True, False, time.monotonic()
-        units = " ".join(AUTO_UNITS.values())
-        command = (
-            f"ccswap list --json; printf '\\n{MARKER}'; "
-            f"for u in {units}; do s=$(systemctl --user is-active \"$u\" 2>/dev/null); "
-            f"systemctl --user cat \"$u\" >/dev/null 2>&1 || s=missing; "  # is-active says inactive
-            f"printf ' %s=%s' \"$u\" \"$s\"; done"
-        )
+        command = "a=''; "
+        for kind in self._auto_kinds() if self.auto_on else ():
+            args = ["ccswap", *([] if kind == "claude" else [kind]), "auto", "--once"]
+            if threshold:
+                args += ["--threshold", f"{threshold:g}"]
+            command += f'{shlex.join(args)} >/dev/null 2>&1; a="$a {kind}=$?"; '
+        command += f"ccswap list --json; printf '\\n{MARKER}%s' \"$a\""
         try:
             proc = self.run(command, timeout=POLL_TIMEOUT_S)
             self.providers, self.auto = parse_poll(proc.stdout or "", proc.stderr or "")
@@ -124,11 +126,23 @@ class RemoteHost:
         except subprocess.TimeoutExpired:
             self.error = f"{self.host}: timed out"
         except (OSError, ValueError) as e:
-            self.error = str(e) if isinstance(e, ValueError) else f"ssh failed: {e}"
+            self.error = self.invalid or (str(e) if isinstance(e, ValueError) else f"ssh failed: {e}")
         finally:
             self.polling, self.dirty = False, True
 
+    def _auto_kinds(self) -> list[str]:
+        """Providers the remote has accounts for (Claude before the first poll)."""
+        kinds = [p["id"] for p in self.providers if p["id"] in AUTO_KINDS and p["accounts"]]
+        return kinds or ["claude"]
+
     # ---- payload -----------------------------------------------------------
+    def title_id(self) -> str:
+        """The remote provider the menu bar icon follows: the first with an active account."""
+        for p in self.providers:
+            if any(a.get("active") for a in p["accounts"]):
+                return f"{p['id']}@{self.host}"
+        return f"claude@{self.host}"
+
     def entries(self, now: float, blank_passed) -> list[dict]:
         """popover ``providers[]`` items for this host (only providers with accounts)."""
         out = [self._entry(p, now, blank_passed) for p in self.providers if p.get("accounts")]
@@ -144,12 +158,10 @@ class RemoteHost:
     def _entry(self, provider: dict, now: float, blank_passed) -> dict:
         kind = provider.get("id") or "claude"
         caps = dict(provider.get("capabilities") or {})
-        unit = AUTO_UNITS.get(kind)
-        caps.update(disable=False, sessionMode=False, autoSwitch=bool(caps.get("autoSwitch") and unit))
-        state = self.auto.get(unit, "") if unit else ""
-        broken = state not in ("active", "activating", "inactive")  # failed, missing, or no user systemd
-        failure = (f"{unit} isn't installed on {self.host} (see docs/dashboard.md)" if state == "missing"
-                   else f"{unit} is {state or 'unknown'} on {self.host}")
+        caps.update(disable=False, sessionMode=False,
+                    autoSwitch=bool(caps.get("autoSwitch") and kind in AUTO_KINDS))
+        code = self.auto.get(kind) if self.auto_on else None
+        failed = code is not None and code.isdigit() and int(code) in AUTO_FAILED
         return {
             **provider,
             "id": f"{kind}@{self.host}",
@@ -159,9 +171,9 @@ class RemoteHost:
             "capabilities": caps,
             "accounts": [_row(a, now, blank_passed) for a in provider.get("accounts") or []],
             "autoSwitch": {
-                "enabled": state in ("active", "activating"),
-                "running": state == "active",
-                "failure": failure if broken else None,
+                "enabled": self.auto_on,
+                "running": self.auto_on,
+                "failure": f"auto-switch check failed on {self.host} (exit {code})" if failed else None,
             } if caps["autoSwitch"] else None,
             "refreshing": self.polling,
             "addToken": False,
@@ -179,7 +191,7 @@ class RemoteHost:
 
 
 def parse_poll(stdout: str, stderr: str = "") -> tuple[list[dict], dict[str, str]]:
-    """Split the poll's output into ``providers[]`` and the units' states."""
+    """Split the poll's output into ``providers[]`` and each ``auto --once`` exit code."""
     body, _, tail = stdout.rpartition(MARKER)
     if not _:
         body, tail = stdout, ""

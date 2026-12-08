@@ -443,13 +443,7 @@ def _make_shell_class():
             button.setToolTip_(f"ccswap: {self.controller.title_label()}")  # the title itself carries no provider tag
             payload = payload or self.controller.payload()
             fill = title_ring_pct(payload)
-            try:
-                from ccswap.brand import status_image
-
-                image = status_image(fill)  # one icon: the ccswap ring, no provider logo beside it
-            except Exception:  # brand glyph not available yet: keep the ring
-                image = _ring_image(fill)
-            button.setImage_(image)
+            button.setImage_(_ring_image(fill))  # one plain ring that fills with the usage
             button.setImagePosition_(2 if title else 1)  # NSImageLeft / NSImageOnly
             return payload
 

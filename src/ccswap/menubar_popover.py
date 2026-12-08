@@ -323,8 +323,10 @@ def _confirm(title: str, message: str) -> bool:
 
 
 def tightest_used_pct(payload: dict) -> float | None:
-    """Highest window pct of the title provider's active account (ring fill)."""
+    """The ring fill: the title provider's active account, in the window ``menubar.titlePct``
+    names (``5h`` or ``7d``); ``both``/``off`` take the higher of its account-wide windows."""
     resolved = (payload.get("title") or {}).get("resolved")
+    only = (payload.get("settings") or {}).get("titlePct")
     for prov in payload.get("providers", ()):
         if prov.get("id") != resolved:
             continue
@@ -332,6 +334,10 @@ def tightest_used_pct(payload: dict) -> float | None:
             if acct.get("active"):
                 wins = acct.get("windows") or []
                 acct_wide = [w for w in wins if not w.get("scope")] or wins
+                if only in ("5h", "7d"):
+                    short = only == "5h"
+                    acct_wide = [w for w in acct_wide if (w.get("durationS") or 0) and
+                                 ((w["durationS"] <= 21600) == short)] or acct_wide
                 pcts = [w["pct"] for w in acct_wide if isinstance(w.get("pct"), (int, float))]
                 return max(pcts) if pcts else None
     return None

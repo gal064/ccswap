@@ -328,3 +328,14 @@ def test_terminate_replies_are_appkits():
     appkit = pytest.importorskip("AppKit")
     assert (mp.NS_TERMINATE_NOW, mp.NS_TERMINATE_LATER) == (appkit.NSTerminateNow, appkit.NSTerminateLater)
     assert appkit.NSTerminateCancel not in (mp.NS_TERMINATE_NOW, mp.NS_TERMINATE_LATER)
+
+
+def test_ring_follows_title_pct():
+    acct = {"active": True, "windows": [
+        {"id": "5h", "durationS": 18000, "pct": 5.0},
+        {"id": "7d", "durationS": 604800, "pct": 14.0},
+        {"id": "model:Fable", "durationS": 604800, "pct": 60.0, "scope": {"model": "Fable"}}]}
+    payload = {"title": {"resolved": "claude@devbox"}, "providers": [{"id": "claude@devbox", "accounts": [acct]}]}
+    for pct, want in (("5h", 5.0), ("7d", 14.0), ("both", 14.0), ("off", 14.0)):
+        payload["settings"] = {"titlePct": pct}
+        assert mp.tightest_used_pct(payload) == want

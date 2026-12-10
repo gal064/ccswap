@@ -388,9 +388,15 @@ def _ring_image(used_pct: float | None, auto_on: bool = False):
             (9, 9), 7, 90, 90 - 360 * max(frac, 0.02), True
         )
         arc.stroke()
-    if auto_on:  # a dot in the middle: auto-switch is switching for this provider
-        NSColor.blackColor().set()
-        NSBezierPath.bezierPathWithOvalInRect_(((6.5, 6.5), (5, 5))).fill()
+    if auto_on:  # an "A" in the middle: auto-switch is switching for this provider
+        from AppKit import NSAttributedString, NSFont, NSFontAttributeName, NSForegroundColorAttributeName
+
+        letter = NSAttributedString.alloc().initWithString_attributes_("A", {
+            NSFontAttributeName: NSFont.boldSystemFontOfSize_(8.5),
+            NSForegroundColorAttributeName: NSColor.blackColor(),
+        })
+        w, h = letter.size()
+        letter.drawAtPoint_((9 - w / 2, 9 - h / 2))
     img.unlockFocus()
     img.setTemplate_(True)
     return img

@@ -356,7 +356,7 @@ def test_title_auto_state_follows_ring_provider():
     assert set(mp.AUTO_TOOLTIP) == {"on", "off", "failed", "stopped"}
 
 
-def test_ring_image_draws_auto_dot():
+def test_ring_image_draws_auto_letter():
     pytest.importorskip("AppKit")
     plain, dotted = mp._ring_image(40), mp._ring_image(40, auto_on=True)
     assert plain.TIFFRepresentation() != dotted.TIFFRepresentation()

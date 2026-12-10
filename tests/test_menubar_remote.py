@@ -135,6 +135,8 @@ def test_unreachable_keeps_last_data_with_error():
     entries = remote.entries(remote.checked_at + 300, _blank_passed_windows)
     assert len(entries[0]["accounts"]) == 2
     assert "timed out" in entries[0]["error"] and "last read 5m ago" in entries[0]["error"]
+    remote.auto_on = True  # auto-switch can't run on a host it can't reach: no "running" dot
+    assert entry(remote)["autoSwitch"] == {"enabled": True, "running": False, "failure": None}
     fresh = RemoteHost("devbox", run=ssh)
     fresh.poll()
     placeholder = entry(fresh)

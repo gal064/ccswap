@@ -175,7 +175,7 @@ class RemoteHost:
             "accounts": [_row(a, now, blank_passed) for a in provider.get("accounts") or []],
             "autoSwitch": {
                 "enabled": self.auto_on,
-                "running": self.auto_on,
+                "running": self.auto_on and not self.error,  # not while the host is unreachable
                 "failure": f"auto-switch check failed on {self.host} (exit {code})" if failed else None,
             } if caps["autoSwitch"] else None,
             "refreshing": self.polling,

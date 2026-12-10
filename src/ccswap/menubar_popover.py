@@ -349,7 +349,28 @@ def title_ring_pct(payload: dict) -> float | None:
     return None if used is None else direction.percent(used)
 
 
-def _ring_image(used_pct: float | None):
+def title_auto_state(payload: dict) -> str | None:
+    """Auto-switch of the provider the ring follows: ``on`` (switching), ``failed``,
+    ``stopped`` (enabled, engine not running), ``off``, or None (no auto-switch there)."""
+    resolved = (payload.get("title") or {}).get("resolved")
+    for prov in payload.get("providers", ()):
+        if prov.get("id") == resolved:
+            auto = prov.get("autoSwitch")
+            if not isinstance(auto, dict):
+                return None
+            if not auto.get("enabled"):
+                return "off"
+            if auto.get("failure"):
+                return "failed"
+            return "on" if auto.get("running") else "stopped"
+    return None
+
+
+AUTO_TOOLTIP = {"on": "auto-switch on", "off": "auto-switch off",
+                "failed": "auto-switch failed", "stopped": "auto-switch not running"}
+
+
+def _ring_image(used_pct: float | None, auto_on: bool = False):
     from AppKit import NSBezierPath, NSColor, NSImage
 
     img = NSImage.alloc().initWithSize_((18, 18))
@@ -367,6 +388,9 @@ def _ring_image(used_pct: float | None):
             (9, 9), 7, 90, 90 - 360 * max(frac, 0.02), True
         )
         arc.stroke()
+    if auto_on:  # a dot in the middle: auto-switch is switching for this provider
+        NSColor.blackColor().set()
+        NSBezierPath.bezierPathWithOvalInRect_(((6.5, 6.5), (5, 5))).fill()
     img.unlockFocus()
     img.setTemplate_(True)
     return img
@@ -446,10 +470,12 @@ def _make_shell_class():
             button = self.item.button()
             title = self.controller.title(icon=False)
             button.setTitle_(f" {title}" if title else "")
-            button.setToolTip_(f"ccswap: {self.controller.title_label()}")  # the title itself carries no provider tag
             payload = payload or self.controller.payload()
+            auto = title_auto_state(payload)
+            tip = f"ccswap: {self.controller.title_label()}"  # the title itself carries no provider tag
+            button.setToolTip_(f"{tip} · {AUTO_TOOLTIP[auto]}" if auto else tip)
             fill = title_ring_pct(payload)
-            button.setImage_(_ring_image(fill))  # one plain ring that fills with the usage
+            button.setImage_(_ring_image(fill, auto == "on"))  # a ring that fills with the usage
             button.setImagePosition_(2 if title else 1)  # NSImageLeft / NSImageOnly
             return payload
 

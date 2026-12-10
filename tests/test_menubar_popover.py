@@ -339,3 +339,24 @@ def test_ring_follows_title_pct():
     for pct, want in (("5h", 5.0), ("7d", 14.0), ("both", 14.0), ("off", 14.0)):
         payload["settings"] = {"titlePct": pct}
         assert mp.tightest_used_pct(payload) == want
+
+
+def test_title_auto_state_follows_ring_provider():
+    def payload(auto, resolved="claude"):
+        return {"title": {"resolved": resolved}, "providers": [
+            {"id": "codex", "autoSwitch": {"enabled": True, "running": True, "failure": None}},
+            {"id": "claude", "autoSwitch": auto}]}
+    on = {"enabled": True, "running": True, "failure": None}
+    assert mp.title_auto_state(payload(on)) == "on"
+    assert mp.title_auto_state(payload({**on, "enabled": False})) == "off"
+    assert mp.title_auto_state(payload({**on, "running": False})) == "stopped"
+    assert mp.title_auto_state(payload({**on, "failure": "boom"})) == "failed"
+    assert mp.title_auto_state(payload(None)) is None  # provider without auto-switch
+    assert mp.title_auto_state(payload(on, resolved="gemini")) is None
+    assert set(mp.AUTO_TOOLTIP) == {"on", "off", "failed", "stopped"}
+
+
+def test_ring_image_draws_auto_dot():
+    pytest.importorskip("AppKit")
+    plain, dotted = mp._ring_image(40), mp._ring_image(40, auto_on=True)
+    assert plain.TIFFRepresentation() != dotted.TIFFRepresentation()

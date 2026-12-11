@@ -637,7 +637,7 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         ),
         SettingSpec(
             "menubar", "remoteAutoSwitch", "remote_auto_switch", "bool",
-            help="Auto-switch menubar.remoteHost's accounts at each refresh (ccswap auto --once over SSH)",
+            help="Run auto-switch on menubar.remoteHost as a systemd user service the menu bar starts and stops",
         ),
     )
 }

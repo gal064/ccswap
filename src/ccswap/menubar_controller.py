@@ -978,6 +978,7 @@ class MenuBarController:
             self.alert(APP, f"Couldn't set threshold: {e}")
             return False
         self._restart_running_engines()  # the shared setting applies immediately
+        self._remote_settings_changed()
         return True
 
     def set_strategy(self, value: str) -> bool:
@@ -987,7 +988,13 @@ class MenuBarController:
             self.alert(APP, f"Couldn't set strategy: {e}")
             return False
         self._restart_running_engines()  # like the threshold: the shared setting applies now
+        self._remote_settings_changed()
         return True
+
+    def _remote_settings_changed(self) -> None:
+        """Poll now, so the remote's auto-switch service picks up the new setting."""
+        if self.remote is not None and self.remote.auto_on:
+            self.remote.due = True
 
     def set_quota_display(self, value: str) -> bool:
         return self._save_quota_preference("ui.quotaDisplay", value)

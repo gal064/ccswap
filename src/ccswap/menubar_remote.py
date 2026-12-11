@@ -7,15 +7,18 @@ refresh interval (``menubar.refreshInterval``, at least a minute) it runs
 ``ccswap list --json`` there and shows each provider that has accounts as a
 tab, e.g. "Claude Code · devbox".
 
-With ``menubar.remoteAutoSwitch`` on, the same ssh call first runs
-``ccswap [codex] auto --once`` with this Mac's ``autoswitch.threshold`` (and,
-for Claude, ``autoswitch.strategy``),
-so one interval drives both the display and the switching. Switching happens
-only while this Mac is awake and can reach the host.
+``menubar.remoteAutoSwitch`` turns a systemd user service on the host on or
+off: ``ccswap-auto-claude`` (and ``ccswap-auto-codex`` when the host has Codex
+accounts) runs ``ccswap [codex] auto`` there with this Mac's
+``autoswitch.threshold`` (and, for Claude, ``autoswitch.strategy``), so the host
+keeps switching while this Mac sleeps. Each poll first brings the service in
+line with the toggle and those settings (rewriting and restarting it only when
+they changed), then reads its state for the popover. Hosts without systemd
+show an error instead.
 
-Nothing here talks to Anthropic or OpenAI. ``list`` and ``auto --once`` run the
-remote machine's normal store-paced pass, so polling the remote more often
-does not add usage requests (see poll_policy).
+Nothing here talks to Anthropic or OpenAI. ``list`` runs the remote machine's
+normal store-paced pass, so polling the remote more often does not add usage
+requests (see poll_policy).
 
 Threading: ``poll`` and ``run`` block (ssh); call them from a worker thread.
 They only rebind plain attributes, like the controller's refresh workers.
@@ -37,11 +40,14 @@ SSH_OPTS = (
 )
 # A non-interactive ssh shell often lacks ~/.local/bin, where uv and pipx install ccswap.
 REMOTE_PATH = 'export PATH="$HOME/.local/bin:$PATH"; '
-POLL_TIMEOUT_S = 90  # `auto --once` and `list` may each fetch usage for due accounts
+POLL_TIMEOUT_S = 90  # `list` may fetch usage for due accounts
 ACTION_TIMEOUT_S = 60
 MIN_INTERVAL_S = 60  # an ssh round trip plus two ccswap starts; more often shows nothing new
-AUTO_KINDS = ("claude", "codex")  # providers with `ccswap [kind] auto --once`
-AUTO_FAILED = (1, 127)  # `auto --once` exit codes: 0 switched, 2 nothing to do, 3 blocked
+AUTO_KINDS = ("claude", "codex")  # providers with a `ccswap [kind] auto` loop
+UNIT = "ccswap-auto-{}"  # the systemd user service per provider kind on the host
+UNIT_DIR = '"$HOME/.config/systemd/user"'
+# Read by ccswap to find its stores; set in the ssh shell, so carried into the unit.
+SERVICE_ENV = ("CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "CODEX_HOME", "XDG_DATA_HOME")
 MARKER = "@@ccswap-auto@@"
 _HOST_RE = re.compile(r"^[A-Za-z0-9_.@:\[\]-]+$")
 REMOTE_ACTIONS = frozenset({"refresh", "switch", "rotate", "toggleAuto", "restartEngine"})
@@ -67,7 +73,7 @@ class RemoteHost:
         self.invalid = None if valid_host(host) else f"menubar.remoteHost {host!r} is not a valid SSH host"
         self._run = run  # tests swap in a fake
         self.providers: list[dict] = []  # the remote `list --json` providers[], as received
-        self.auto: dict[str, str] = {}  # kind -> exit code of the last `auto --once`
+        self.auto: dict[str, str] = {}  # kind -> the host's service state at the last poll
         self.auto_on = False  # menubar.remoteAutoSwitch, kept current by the controller
         self.error: str | None = self.invalid
         self.checked_at: float | None = None  # epoch of the last good poll
@@ -111,16 +117,16 @@ class RemoteHost:
         return self.due or self.last_poll is None or now - self.last_poll >= interval
 
     def poll(self, threshold: float | None = None, strategy: str | None = None) -> None:
-        """Worker thread: one ssh round trip. With auto on, ``auto --once`` first, then ``list``."""
+        """Worker thread: one ssh round trip. Align the auto-switch services, then ``list``."""
         self.polling, self.due, self.last_poll = True, False, time.monotonic()
+        on = self._auto_kinds() if self.auto_on else []
+        known = bool(self.providers) or not self.auto_on  # before the first list, leave Codex's alone
         command = "a=''; "
-        for kind in self._auto_kinds() if self.auto_on else ():
-            args = ["ccswap", *([] if kind == "claude" else [kind]), "auto", "--once"]
-            if threshold:
-                args += ["--threshold", f"{threshold:g}"]
-            if strategy and kind == "claude":  # `ccswap codex auto` has no --strategy
-                args += ["--strategy", strategy]
-            command += f'{shlex.join(args)} >/dev/null 2>&1; a="$a {kind}=$?"; '
+        for kind in AUTO_KINDS:
+            if kind in on:
+                command += _service_on(kind, threshold, strategy)
+            elif known:
+                command += _service_off(kind)
         command += f"ccswap list --json; printf '\\n{MARKER}%s' \"$a\""
         try:
             proc = self.run(command, timeout=POLL_TIMEOUT_S)
@@ -163,8 +169,7 @@ class RemoteHost:
         caps = dict(provider.get("capabilities") or {})
         caps.update(disable=False, sessionMode=False,
                     autoSwitch=bool(caps.get("autoSwitch") and kind in AUTO_KINDS))
-        code = self.auto.get(kind) if self.auto_on else None
-        failed = code is not None and code.isdigit() and int(code) in AUTO_FAILED
+        state = self.auto.get(kind) if self.auto_on else None
         return {
             **provider,
             "id": f"{kind}@{self.host}",
@@ -175,8 +180,9 @@ class RemoteHost:
             "accounts": [_row(a, now, blank_passed) for a in provider.get("accounts") or []],
             "autoSwitch": {
                 "enabled": self.auto_on,
-                "running": self.auto_on and not self.error,  # not while the host is unreachable
-                "failure": f"auto-switch check failed on {self.host} (exit {code})" if failed else None,
+                # not while the host is unreachable: its last state may be stale
+                "running": self.auto_on and not self.error and state == "active",
+                "failure": _service_failure(state, self.host),
             } if caps["autoSwitch"] else None,
             "refreshing": self.polling,
             "addToken": False,
@@ -193,8 +199,71 @@ class RemoteHost:
         }
 
 
+def _service_on(kind: str, threshold: float | None, strategy: str | None) -> str:
+    """Shell: write the kind's unit (restart it if that changed), enable and start it, read its state."""
+    unit = UNIT.format(kind)
+    args = [*([] if kind == "claude" else [kind]), "auto"]
+    if threshold:
+        args += ["--threshold", f"{threshold:g}"]
+    if strategy and kind == "claude":  # `ccswap codex auto` has no --strategy
+        args += ["--strategy", strategy]
+    def quoted(*lines: str) -> str:
+        return " ".join(shlex.quote(line) for line in lines)
+
+    lines = " ".join((
+        # The version changes the file on an upgrade there, which restarts the service onto it.
+        '"# $("$c" --version 2>/dev/null)"',
+        quoted("[Unit]", f"Description=ccswap auto-switch ({kind}), managed by the ccswap menu bar",
+               "[Service]", "Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin"),
+        *(f'"${{{v}:+Environment=\\"{v}=${v}\\"}}"' for v in SERVICE_ENV),  # a blank line when unset
+        '"ExecStart=$c "' + shlex.quote(shlex.join(args)),
+        # on-failure: a clean exit (another auto-switch holds the lock) stays stopped and shows.
+        quoted("Restart=on-failure", "RestartSec=30", "[Install]", "WantedBy=default.target"),
+    ))
+    return (
+        f'f={UNIT_DIR}/{unit}.service; '
+        f'c=$(command -v ccswap) && mkdir -p "${{f%/*}}" && printf \'%s\\n\' {lines} > "$f.new" && '
+        f'if [ "$(cat "$f.new")" = "$(cat "$f" 2>/dev/null)" ]; then rm -f "$f.new"; '
+        # A failed reload drops the file, so the next poll tries again.
+        f'else mv "$f.new" "$f" && {{ systemctl --user daemon-reload && systemctl --user restart {unit} || rm -f "$f"; }}; '
+        f'fi >/dev/null 2>&1; '
+        f'systemctl --user enable {unit} >/dev/null 2>&1; '
+        # Read the state before starting it again, so a service that died shows as such once.
+        f's=$(systemctl --user is-active {unit} 2>/dev/null); '
+        f'[ "$s" = active ] || systemctl --user start --no-block {unit} >/dev/null 2>&1; '
+        # Without lingering, systemd stops the service once nobody is logged in.
+        f'[ "$s" = active ] && [ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" = no ] && s=nolinger; '
+        f'a="$a {kind}=${{s:-none}}"; '
+    )
+
+
+def _service_off(kind: str) -> str:
+    """Shell: stop, disable and delete the kind's unit if this menu bar ever wrote one."""
+    unit = UNIT.format(kind)
+    return (
+        f'f={UNIT_DIR}/{unit}.service; if [ -e "$f" ]; then '
+        f'systemctl --user disable --now {unit} && rm -f "$f" && systemctl --user daemon-reload; '
+        f'fi >/dev/null 2>&1; '
+    )
+
+
+def _service_failure(state: str | None, host: str) -> str | None:
+    """What the popover says about the host's auto-switch service; None when it's fine."""
+    if state is None or state == "active":
+        return None
+    if state == "activating":  # Type=simple is active at once: this is waiting out RestartSec
+        return f"auto-switch on {host} keeps exiting (journalctl --user -u ccswap-auto-*)"
+    if state == "inactive":
+        return f"auto-switch on {host} stopped; another `ccswap auto` may be running there"
+    if state == "none":
+        return f"auto-switch on {host} needs systemd (systemctl --user)"
+    if state == "nolinger":
+        return f"auto-switch on {host} stops when you log out there: run `loginctl enable-linger` on it"
+    return f"auto-switch service is {state} on {host} (journalctl --user -u ccswap-auto-*)"
+
+
 def parse_poll(stdout: str, stderr: str = "") -> tuple[list[dict], dict[str, str]]:
-    """Split the poll's output into ``providers[]`` and each ``auto --once`` exit code."""
+    """Split the poll's output into ``providers[]`` and each auto-switch service's state."""
     body, _, tail = stdout.rpartition(MARKER)
     if not _:
         body, tail = stdout, ""

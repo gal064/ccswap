@@ -333,3 +333,40 @@ def test_spend_alerts_are_included_in_default_events():
         )
     )
     assert [c[1]["event"] for c in rec.calls] == ["spend-active", "spend-increase"]
+
+
+def test_switch_blocked_on_two_accounts_both_sent():
+    from ccswap.autoswitch import SwitchBlockedEvent
+
+    def blocked(n: int) -> SwitchBlockedEvent:
+        return SwitchBlockedEvent(
+            active={"number": n, "email": f"{n}@example.com"},
+            used_pct=98.0,
+            gate="",
+            gate_pct=90.0,
+            reason="no-viable-target",
+            candidates=["#3 skip-live-session"],
+        )
+
+    n, rec = _notifier()
+    n.handle(blocked(1))
+    n.handle(blocked(2))
+    n.handle(blocked(1))
+    assert [c[2]["CCSWAP_EVENT"] for c in rec.calls] == ["switch-blocked"] * 2
+    assert rec.calls[0][2]["CCSWAP_TITLE"] == "Claude Code: Auto-switch blocked"
+
+
+def test_codex_credits_spent_repeats_hourly_per_account():
+    from ccswap.codex_autoswitch import CodexCreditsSpentEvent
+
+    def spent(n: int, balance: float) -> CodexCreditsSpentEvent:
+        return CodexCreditsSpentEvent(
+            account={"number": n, "email": f"{n}@example.com"}, previous=100.0, balance=balance,
+        )
+
+    n, rec = _notifier()
+    n.handle(spent(1, 99.0))
+    n.handle(spent(1, 98.0))  # same account inside the hour: held back
+    n.handle(spent(2, 90.0))
+    assert [c[2]["CCSWAP_EVENT"] for c in rec.calls] == ["codex-credits-spent"] * 2
+    assert notify.event_title("codex-credits-spent", "codex") == "Codex: Credits spent"

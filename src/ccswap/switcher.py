@@ -2811,6 +2811,13 @@ class ClaudeAccountSwitcher:
         """Public wrapper: PIDs of live ``cswap run`` sessions for a slot."""
         return self._live_session_pids(account_num, email)
 
+    def live_session_starts_for(self, account_num: str, email: str) -> list[float]:
+        """Start times (epoch seconds) of live ``cswap run`` sessions for a slot."""
+        from ccswap.session import scan_live_sessions
+
+        sessions, _ = scan_live_sessions(self._session_dir(account_num, email))
+        return [s.started_at / 1000 for s in sessions]
+
     def session_profile_quiescent_for(self, account_num: str, email: str) -> bool:
         """No live ``cswap run`` session on a slot, and every record was readable."""
         from ccswap.session import profile_is_quiescent
@@ -8736,6 +8743,7 @@ class ClaudeAccountSwitcher:
             account_num, email
         )
         if creds:
+            self._refuse_lapsed_login(account_num, email, creds)
             return creds
         if unreadable:
             # The backup may exist but the Keychain cannot be read right now
@@ -8749,6 +8757,26 @@ class ClaudeAccountSwitcher:
         raise SwitchError(
             f"Account-{account_num} has no stored credentials. "
             f"Re-add with: ccswap --add-account --slot {account_num}"
+        )
+
+    def _refuse_lapsed_login(self, account_num: str, email: str, creds: str) -> None:
+        """Refuse to activate a stored login whose ``refreshTokenExpiresAt`` is past.
+
+        Once that stamp passes, the login cannot be renewed: every Claude Code
+        on the machine would be signed out at its next request, while the
+        switch reports success. `list` already shows such a slot as
+        "re-login needed"; this makes the switch agree with it. Applies under
+        --force too, since no rewrite can make a lapsed login sign in. Logins
+        without the stamp (older Claude Code) are let through, as unknown.
+        """
+        expires_at = oauth.login_expires_at_epoch(creds)
+        if expires_at is None or expires_at > time.time():
+            return
+        raise SwitchError(
+            f"Account-{account_num} ({email}): its saved login expired "
+            f"{oauth.login_expiry_clock(expires_at)}, so switching to it would "
+            f"sign Claude Code out. Renew it first with: "
+            f"ccswap relogin {account_num}"
         )
 
     def _refuse_session_shell(self) -> None:
